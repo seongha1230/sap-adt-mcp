@@ -6,9 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { withProfileLock } from '../dist/lib/profileLock.js';
+import { withProfileLock } from '../.tsc/lib/profileLock.js';
 
-const lockModule = fileURLToPath(new URL('../dist/lib/profileLock.js', import.meta.url));
+const lockModule = fileURLToPath(new URL('../.tsc/lib/profileLock.js', import.meta.url));
 const dir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'sap-lock-'));
 
 test('logins through one profile from several processes run one at a time', async () => {

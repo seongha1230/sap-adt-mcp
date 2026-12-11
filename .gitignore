@@ -1,5 +1,6 @@
 node_modules/
-dist/
+!dist/node_modules/
+.tsc/
 .env
 *.log
 .DS_Store
