@@ -32,8 +32,6 @@ SAP_SYSTEM_ID=Z5U
 SAP_LANGUAGE=EN
 ```
 
-Chrome 또는 Edge가 필요합니다.
-
 ## 도구 목록 (139개)
 
 | 분류 | 도구 |
