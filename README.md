@@ -2,9 +2,14 @@
 
 SAP ABAP 개발 도구(ADT)를 MCP 도구로 제공하는 서버입니다.
 
+## 먼저 실행
+
 ```bash
-npm install && npm run build   # → dist/index.js 를 MCP 클라이언트에 등록
+npm install && npm run build
 ```
+
+소스가 TypeScript라 바로 실행할 수 없습니다. 이 명령으로 필요한 라이브러리를 받고 실행 파일 `dist/index.js`를 만듭니다.
+그다음 MCP 클라이언트에 `node <절대경로>/dist/index.js`와 아래 환경변수를 등록하세요.
 
 ## 환경변수
 

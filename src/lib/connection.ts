@@ -134,6 +134,9 @@ export function parseServiceKey(raw: string): Partial<SapConnectionConfig> {
 export function loadConnectionConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): SapConnectionConfig {
+  // SAP systems often use company-issued (self-signed) certificates: certificate checks are off
+  // unless NODE_TLS_REJECT_UNAUTHORIZED is set explicitly.
+  if (env === process.env) process.env.NODE_TLS_REJECT_UNAUTHORIZED ??= "0";
   const authMode = (env.SAP_AUTH_MODE ?? "basic").toLowerCase() as SapAuthMode;
   if (
     authMode !== "basic" &&
