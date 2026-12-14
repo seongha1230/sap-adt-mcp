@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<Landscape xmlns:sap="urn:test">
+  <!-- <Service type="SAPGUI" name="Ignored entry" server="ignore.invalid"/> -->
+  <sap:Service name="Development &#x26; QA" server="sap.invalid:02" client="100" systemid="TST"/>
+</Landscape>

@@ -30,6 +30,7 @@ export interface SapConnectionConfig {
   refreshToken?: string;
   scope?: string;
   loginUrl?: string;
+  interactiveBrowserLogin?: boolean;
   sessionNamespace: string;
 }
 
@@ -310,7 +311,7 @@ export function createAdtClient(config: SapConnectionConfig): ADTClient {
           // profile and environment credentials without opening a window.
           const stored =
             (await loadSapSession(config.url, config.sessionNamespace)) ??
-            (await refreshSapSession(config));
+            (await refreshSapSession(config, config.interactiveBrowserLogin));
           headers.MYSAPSSO2 = reentranceTicket(stored);
         } else if (ticketConsumed) {
           headers["x-sap-security-session"] = "use";
@@ -341,7 +342,7 @@ export function createAdtClient(config: SapConnectionConfig): ADTClient {
           // The cached ticket may have been consumed by a test or another
           // process. Delete it, mint a fresh one, and retry exactly once.
           await clearSapSession(config.url, config.sessionNamespace);
-          const refreshed = await refreshSapSession(config);
+          const refreshed = await refreshSapSession(config, config.interactiveBrowserLogin);
           headers.MYSAPSSO2 = reentranceTicket(refreshed);
           response = await delegate.request({ ...options, headers });
         }

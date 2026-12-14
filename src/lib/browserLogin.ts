@@ -3,7 +3,7 @@ import http from "http";
 import os from "os";
 import path from "path";
 import { createHash } from "crypto";
-import { chromium, type Locator, type Page } from "playwright-core";
+import { chromium, type BrowserContext, type Locator, type Page } from "playwright-core";
 import type { SapConnectionConfig } from "./connection";
 import { saveSapSession } from "./sessionStore";
 import { withProfileLock } from "./profileLock";
@@ -233,8 +233,8 @@ async function issueTicket(
 ): Promise<string> {
   if (!config.loginUrl)
     throw new Error("SAP_LOGIN_URL is required for browser_sso");
-  const username = process.env.SAP_LOGIN_USER?.trim() || config.user;
-  const password = process.env.SAP_LOGIN_PASSWORD;
+  const username = config.interactiveBrowserLogin ? "" : process.env.SAP_LOGIN_USER?.trim() || config.user;
+  const password = config.interactiveBrowserLogin ? undefined : process.env.SAP_LOGIN_PASSWORD;
   if (!interactive && (!username || !password)) {
     throw new Error(
       "Headless SAP login needs SAP_LOGIN_USER and SAP_LOGIN_PASSWORD",
@@ -244,12 +244,14 @@ async function issueTicket(
   await fs.mkdir(profile, { recursive: true, mode: 0o700 });
   await fs.chmod(profile, 0o700).catch(() => undefined);
   const callback = await callbackServer();
-  const context = await chromium.launchPersistentContext(profile, {
-    executablePath: await browserPath(),
-    headless: !interactive,
-    args: ["--no-first-run", "--no-default-browser-check"],
-  });
+  let context: BrowserContext | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    context = await chromium.launchPersistentContext(profile, {
+      executablePath: await browserPath(),
+      headless: !interactive,
+      args: ["--no-first-run", "--no-default-browser-check"],
+    });
     const page = context.pages()[0] ?? (await context.newPage());
     const ticketUrl = new URL(
       "/sap/bc/adt/core/http/reentranceticket",
@@ -271,7 +273,7 @@ async function issueTicket(
         callback.ticket,
         automation,
         new Promise<never>((_, reject) =>
-          setTimeout(
+          timer = setTimeout(
             () => reject(new Error(`SAP login timed out after ${timeout} ms`)),
             timeout,
           ),
@@ -279,7 +281,7 @@ async function issueTicket(
       ]);
     } catch (error) {
       if (!interactive) console.error(await whereLoginStopped(page));
-      if (process.env.SAP_DEBUG === "1") {
+      if (process.env.SAP_DEBUG === "1" && !config.interactiveBrowserLogin) {
         const screenshot = path.join(
           process.env.SAP_LOGIN_DEBUG_DIR ?? os.tmpdir(),
           "sap-login-debug.png",
@@ -307,8 +309,12 @@ async function issueTicket(
       throw error;
     }
   } finally {
-    await context.close();
-    await callback.close();
+    clearTimeout(timer);
+    try {
+      await context?.close();
+    } finally {
+      await callback.close();
+    }
   }
 }
 

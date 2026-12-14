@@ -9,7 +9,7 @@ import {
   McpError,
   ErrorCode,
 } from "@modelcontextprotocol/sdk/types.js";
-import { ADTClient } from "abap-adt-api";
+import type { ADTClient } from "abap-adt-api";
 import path from "path";
 import { AuthHandlers } from "./handlers/AuthHandlers.js";
 import { TransportHandlers } from "./handlers/TransportHandlers.js";
@@ -39,45 +39,64 @@ import { RevisionHandlers } from "./handlers/RevisionHandlers.js";
 import { CommunicationScenarioHandlers } from "./handlers/CommunicationScenarioHandlers.js";
 import { HttpServiceHandlers } from "./handlers/HttpServiceHandlers.js";
 import {
-  createAdtClient,
   loadConnectionConfig,
   type SapConnectionConfig,
 } from "./lib/connection.js";
 
-config({ path: path.resolve(__dirname, "../.env") });
+import { ConnectionSetupError, openDefaultBrowser, setupTimeout } from "./lib/connectWizard.js";
+import { LazyConnection } from "./lib/lazyConnection.js";
+
+function getEnvironmentConnection(): SapConnectionConfig | undefined {
+  config({ path: path.resolve(__dirname, "../.env") });
+  const hasConnection = ["SAP_URL", "SAP_SERVICE_KEY_JSON", "SAP_AUTH_MODE", "SAP_USER", "SAP_PASSWORD",
+    "SAP_LOGIN_URL", "SAP_OAUTH_CLIENT_ID", "SAP_OAUTH_TOKEN_URL"].some(key => process.env[key]?.trim());
+  if (!hasConnection) return undefined;
+  try {
+    return loadConnectionConfig();
+  } catch {
+    throw new ConnectionSetupError("The SAP environment connection is incomplete or invalid. Check the SAP variables or remove them to use browser setup.");
+  }
+}
+
+function makeHandlers(client?: ADTClient) {
+  return {
+    authHandlers: new AuthHandlers(client),
+    transportHandlers: new TransportHandlers(client),
+    objectHandlers: new ObjectHandlers(client),
+    classHandlers: new ClassHandlers(client),
+    codeAnalysisHandlers: new CodeAnalysisHandlers(client),
+    objectLockHandlers: new ObjectLockHandlers(client),
+    objectSourceHandlers: new ObjectSourceHandlers(client),
+    objectDeletionHandlers: new ObjectDeletionHandlers(client),
+    objectManagementHandlers: new ObjectManagementHandlers(client),
+    objectRegistrationHandlers: new ObjectRegistrationHandlers(client),
+    nodeHandlers: new NodeHandlers(client),
+    discoveryHandlers: new DiscoveryHandlers(client),
+    unitTestHandlers: new UnitTestHandlers(client),
+    prettyPrinterHandlers: new PrettyPrinterHandlers(client),
+    gitHandlers: new GitHandlers(client),
+    ddicHandlers: new DdicHandlers(client),
+    serviceBindingHandlers: new ServiceBindingHandlers(client),
+    queryHandlers: new QueryHandlers(client),
+    feedHandlers: new FeedHandlers(client),
+    debugHandlers: new DebugHandlers(client),
+    renameHandlers: new RenameHandlers(client),
+    atcHandlers: new AtcHandlers(client),
+    traceHandlers: new TraceHandlers(client),
+    refactorHandlers: new RefactorHandlers(client),
+    revisionHandlers: new RevisionHandlers(client),
+    communicationScenarioHandlers: new CommunicationScenarioHandlers(client),
+    httpServiceHandlers: new HttpServiceHandlers(client),
+  };
+}
 
 export class AbapAdtServer extends Server {
-  private adtClient: ADTClient;
-  private authHandlers: AuthHandlers;
-  private transportHandlers: TransportHandlers;
-  private objectHandlers: ObjectHandlers;
-  private classHandlers: ClassHandlers;
-  private codeAnalysisHandlers: CodeAnalysisHandlers;
-  private objectLockHandlers: ObjectLockHandlers;
-  private objectSourceHandlers: ObjectSourceHandlers;
-  private objectDeletionHandlers: ObjectDeletionHandlers;
-  private objectManagementHandlers: ObjectManagementHandlers;
-  private objectRegistrationHandlers: ObjectRegistrationHandlers;
-  private nodeHandlers: NodeHandlers;
-  private discoveryHandlers: DiscoveryHandlers;
-  private unitTestHandlers: UnitTestHandlers;
-  private prettyPrinterHandlers: PrettyPrinterHandlers;
-  private gitHandlers: GitHandlers;
-  private ddicHandlers: DdicHandlers;
-  private serviceBindingHandlers: ServiceBindingHandlers;
-  private queryHandlers: QueryHandlers;
-  private feedHandlers: FeedHandlers;
-  private debugHandlers: DebugHandlers;
-  private renameHandlers: RenameHandlers;
-  private atcHandlers: AtcHandlers;
-  private traceHandlers: TraceHandlers;
-  private refactorHandlers: RefactorHandlers;
-  private revisionHandlers: RevisionHandlers;
-  private communicationScenarioHandlers: CommunicationScenarioHandlers;
-  private httpServiceHandlers: HttpServiceHandlers;
-  private readonly connectionConfig: SapConnectionConfig;
+  private readonly handlers = new WeakMap<ADTClient, ReturnType<typeof makeHandlers>>();
 
-  constructor() {
+  constructor(
+    private readonly connection = new LazyConnection(getEnvironmentConnection),
+    private readonly openBrowser = openDefaultBrowser,
+  ) {
     super(
       {
         name: "mcp-abap-abap-adt-api",
@@ -90,45 +109,6 @@ export class AbapAdtServer extends Server {
       },
     );
 
-    this.connectionConfig = loadConnectionConfig();
-    this.adtClient = createAdtClient(this.connectionConfig);
-
-    // Initialize handlers
-    this.authHandlers = new AuthHandlers(this.adtClient);
-    this.transportHandlers = new TransportHandlers(this.adtClient);
-    this.objectHandlers = new ObjectHandlers(this.adtClient);
-    this.classHandlers = new ClassHandlers(this.adtClient);
-    this.codeAnalysisHandlers = new CodeAnalysisHandlers(this.adtClient);
-    this.objectLockHandlers = new ObjectLockHandlers(this.adtClient);
-    this.objectSourceHandlers = new ObjectSourceHandlers(this.adtClient);
-    this.objectDeletionHandlers = new ObjectDeletionHandlers(this.adtClient);
-    this.objectManagementHandlers = new ObjectManagementHandlers(
-      this.adtClient,
-    );
-    this.objectRegistrationHandlers = new ObjectRegistrationHandlers(
-      this.adtClient,
-    );
-    this.nodeHandlers = new NodeHandlers(this.adtClient);
-    this.discoveryHandlers = new DiscoveryHandlers(this.adtClient);
-    this.unitTestHandlers = new UnitTestHandlers(this.adtClient);
-    this.prettyPrinterHandlers = new PrettyPrinterHandlers(this.adtClient);
-    this.gitHandlers = new GitHandlers(this.adtClient);
-    this.ddicHandlers = new DdicHandlers(this.adtClient);
-    this.serviceBindingHandlers = new ServiceBindingHandlers(this.adtClient);
-    this.queryHandlers = new QueryHandlers(this.adtClient);
-    this.feedHandlers = new FeedHandlers(this.adtClient);
-    this.debugHandlers = new DebugHandlers(this.adtClient);
-    this.renameHandlers = new RenameHandlers(this.adtClient);
-    this.atcHandlers = new AtcHandlers(this.adtClient);
-    this.traceHandlers = new TraceHandlers(this.adtClient);
-    this.refactorHandlers = new RefactorHandlers(this.adtClient);
-    this.revisionHandlers = new RevisionHandlers(this.adtClient);
-    this.communicationScenarioHandlers = new CommunicationScenarioHandlers(
-      this.adtClient,
-    );
-    this.httpServiceHandlers = new HttpServiceHandlers(this.adtClient);
-
-    // Setup tool handlers
     this.setupToolHandlers();
   }
 
@@ -192,57 +172,65 @@ export class AbapAdtServer extends Server {
   }
 
   private setupToolHandlers() {
-    this.setRequestHandler(ListToolsRequestSchema, async () => {
-      return {
-        tools: [
-          ...this.authHandlers.getTools(),
-          ...this.transportHandlers.getTools(),
-          ...this.objectHandlers.getTools(),
-          ...this.classHandlers.getTools(),
-          ...this.codeAnalysisHandlers.getTools(),
-          ...this.objectLockHandlers.getTools(),
-          ...this.objectSourceHandlers.getTools(),
-          ...this.objectDeletionHandlers.getTools(),
-          ...this.objectManagementHandlers.getTools(),
-          ...this.objectRegistrationHandlers.getTools(),
-          ...this.nodeHandlers.getTools(),
-          ...this.discoveryHandlers.getTools(),
-          ...this.unitTestHandlers.getTools(),
-          ...this.prettyPrinterHandlers.getTools(),
-          ...this.gitHandlers.getTools(),
-          ...this.ddicHandlers.getTools(),
-          ...this.serviceBindingHandlers.getTools(),
-          ...this.queryHandlers.getTools(),
-          ...this.feedHandlers.getTools(),
-          ...this.debugHandlers.getTools(),
-          ...this.renameHandlers.getTools(),
-          ...this.atcHandlers.getTools(),
-          ...this.traceHandlers.getTools(),
-          ...this.refactorHandlers.getTools(),
-          ...this.revisionHandlers.getTools(),
-          ...this.communicationScenarioHandlers.getTools(),
-          ...this.httpServiceHandlers.getTools(),
-          {
-            name: "healthcheck",
-            description: "Check server health and connectivity",
-            inputSchema: {
-              type: "object",
-              properties: {},
-            },
-          },
-        ],
-      };
-    });
+    const tools = [
+      ...Object.values(makeHandlers()).flatMap(handler => handler.getTools()),
+      {
+        name: "healthcheck",
+        description: "Check server health and show the active SAP connection",
+        inputSchema: { type: "object" as const, properties: {} },
+      },
+      {
+        name: "sap_connection_change",
+        description: "Open browser setup to verify and save a different SAP connection",
+        inputSchema: { type: "object" as const, properties: {} },
+      },
+      {
+        name: "sap_connection_clear",
+        description: "Remove the saved SAP connection and its OS credential",
+        inputSchema: { type: "object" as const, properties: {} },
+      },
+    ];
+    const names = new Set(tools.map(tool => tool.name));
+    this.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 
-    this.setRequestHandler(CallToolRequestSchema, async (request) => {
+    this.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       try {
+        const { name } = request.params;
+        if (!names.has(name)) throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+        const present = async (url: string, elicitationId: string, signal: AbortSignal) => {
+          if (!this.getClientCapabilities()?.elicitation?.url) {
+            await this.openBrowser(url);
+            return;
+          }
+          const relatedRequestId = extra.requestId;
+          const result = await this.elicitInput({
+            mode: "url", elicitationId, url,
+            message: "Open the local SAP connection page to set up your SAP ADT connection.",
+          }, { relatedRequestId, signal, timeout: setupTimeout });
+          if (result.action !== "accept") throw new ConnectionSetupError("SAP connection setup was declined or cancelled.");
+          return this.createElicitationCompletionNotifier(elicitationId, { relatedRequestId });
+        };
+        if (name === "sap_connection_clear") {
+          const environmentActive = await this.connection.clear();
+          return this.serializeResult({ status: "cleared", environmentActive });
+        }
+        if (name === "sap_connection_change") {
+          await this.connection.replace(present);
+          return this.serializeResult({ status: "saved" });
+        }
+        const { client, config: connectionConfig } = await this.connection.get(present);
+        let handlers = this.handlers.get(client);
+        if (!handlers) {
+          handlers = makeHandlers(client);
+          this.handlers.set(client, handlers);
+        }
         let result: any;
 
         switch (request.params.name) {
           case "login":
           case "logout":
           case "dropSession":
-            result = await this.authHandlers.handle(
+            result = await handlers.authHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -262,14 +250,14 @@ export class AbapAdtServer extends Server {
           case "transportAddUser":
           case "systemUsers":
           case "transportReference":
-            result = await this.transportHandlers.handle(
+            result = await handlers.transportHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
             break;
           case "lock":
           case "unLock":
-            result = await this.objectLockHandlers.handle(
+            result = await handlers.objectLockHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -279,14 +267,14 @@ export class AbapAdtServer extends Server {
           case "findObjectPath":
           case "objectTypes":
           case "reentranceTicket":
-            result = await this.objectHandlers.handle(
+            result = await handlers.objectHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
             break;
           case "classIncludes":
           case "classComponents":
-            result = await this.classHandlers.handle(
+            result = await handlers.classHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -305,20 +293,20 @@ export class AbapAdtServer extends Server {
           case "fixEdits":
           case "fragmentMappings":
           case "abapDocumentation":
-            result = await this.codeAnalysisHandlers.handle(
+            result = await handlers.codeAnalysisHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
             break;
           case "getObjectSource":
           case "setObjectSource":
-            result = await this.objectSourceHandlers.handle(
+            result = await handlers.objectSourceHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
             break;
           case "deleteObject":
-            result = await this.objectDeletionHandlers.handle(
+            result = await handlers.objectDeletionHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -326,7 +314,7 @@ export class AbapAdtServer extends Server {
           case "activateObjects":
           case "activateByName":
           case "inactiveObjects":
-            result = await this.objectManagementHandlers.handle(
+            result = await handlers.objectManagementHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -334,14 +322,14 @@ export class AbapAdtServer extends Server {
           case "objectRegistrationInfo":
           case "validateNewObject":
           case "createObject":
-            result = await this.objectRegistrationHandlers.handle(
+            result = await handlers.objectRegistrationHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
             break;
           case "nodeContents":
           case "mainPrograms":
-            result = await this.nodeHandlers.handle(
+            result = await handlers.nodeHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -353,7 +341,7 @@ export class AbapAdtServer extends Server {
           case "adtDiscovery":
           case "adtCoreDiscovery":
           case "adtCompatibiliyGraph":
-            result = await this.discoveryHandlers.handle(
+            result = await handlers.discoveryHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -362,7 +350,7 @@ export class AbapAdtServer extends Server {
           case "unitTestEvaluation":
           case "unitTestOccurrenceMarkers":
           case "createTestInclude":
-            result = await this.unitTestHandlers.handle(
+            result = await handlers.unitTestHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -370,7 +358,7 @@ export class AbapAdtServer extends Server {
           case "prettyPrinterSetting":
           case "setPrettyPrinterSetting":
           case "prettyPrinter":
-            result = await this.prettyPrinterHandlers.handle(
+            result = await handlers.prettyPrinterHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -385,7 +373,7 @@ export class AbapAdtServer extends Server {
           case "checkRepo":
           case "remoteRepoInfo":
           case "switchRepoBranch":
-            result = await this.gitHandlers.handle(
+            result = await handlers.gitHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -394,7 +382,7 @@ export class AbapAdtServer extends Server {
           case "ddicElement":
           case "ddicRepositoryAccess":
           case "packageSearchHelp":
-            result = await this.ddicHandlers.handle(
+            result = await handlers.ddicHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -403,21 +391,21 @@ export class AbapAdtServer extends Server {
           case "unPublishServiceBinding":
           case "bindingDetails":
           case "serviceBindingPreviewUrl":
-            result = await this.serviceBindingHandlers.handle(
+            result = await handlers.serviceBindingHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
             break;
           case "tableContents":
           case "runQuery":
-            result = await this.queryHandlers.handle(
+            result = await handlers.queryHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
             break;
           case "feeds":
           case "dumps":
-            result = await this.feedHandlers.handle(
+            result = await handlers.feedHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -435,7 +423,7 @@ export class AbapAdtServer extends Server {
           case "debuggerStep":
           case "debuggerGoToStack":
           case "debuggerSetVariableValue":
-            result = await this.debugHandlers.handle(
+            result = await handlers.debugHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -443,7 +431,7 @@ export class AbapAdtServer extends Server {
           case "renameEvaluate":
           case "renamePreview":
           case "renameExecute":
-            result = await this.renameHandlers.handle(
+            result = await handlers.renameHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -458,7 +446,7 @@ export class AbapAdtServer extends Server {
           case "isProposalMessage":
           case "atcContactUri":
           case "atcChangeContact":
-            result = await this.atcHandlers.handle(
+            result = await handlers.atcHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -472,7 +460,7 @@ export class AbapAdtServer extends Server {
           case "tracesCreateConfiguration":
           case "tracesDeleteConfiguration":
           case "tracesDelete":
-            result = await this.traceHandlers.handle(
+            result = await handlers.traceHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -480,13 +468,13 @@ export class AbapAdtServer extends Server {
           case "extractMethodEvaluate":
           case "extractMethodPreview":
           case "extractMethodExecute":
-            result = await this.refactorHandlers.handle(
+            result = await handlers.refactorHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
             break;
           case "revisions":
-            result = await this.revisionHandlers.handle(
+            result = await handlers.revisionHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -496,7 +484,7 @@ export class AbapAdtServer extends Server {
           case "getCommunicationScenario":
           case "getCommunicationInboundService":
           case "listCommunicationInboundServices":
-            result = await this.communicationScenarioHandlers.handle(
+            result = await handlers.communicationScenarioHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -505,7 +493,7 @@ export class AbapAdtServer extends Server {
           case "getHttpService":
           case "updateHttpService":
           case "deleteHttpService":
-            result = await this.httpServiceHandlers.handle(
+            result = await handlers.httpServiceHandlers.handle(
               request.params.name,
               request.params.arguments,
             );
@@ -515,11 +503,11 @@ export class AbapAdtServer extends Server {
               status: "healthy",
               timestamp: new Date().toISOString(),
               sap: {
-                url: this.connectionConfig.url,
-                authMode: this.connectionConfig.authMode,
-                systemId: this.connectionConfig.sessionNamespace,
-                client: this.connectionConfig.client || undefined,
-                language: this.connectionConfig.language,
+                url: connectionConfig.url,
+                authMode: connectionConfig.authMode,
+                systemId: connectionConfig.sessionNamespace,
+                client: connectionConfig.client || undefined,
+                language: connectionConfig.language,
               },
             };
             break;
@@ -532,7 +520,8 @@ export class AbapAdtServer extends Server {
 
         return this.serializeResult(result);
       } catch (error) {
-        return this.handleError(error);
+        return this.handleError(error instanceof ConnectionSetupError
+          ? new McpError(ErrorCode.InternalError, error.message) : error);
       }
     });
   }
@@ -560,9 +549,9 @@ export class AbapAdtServer extends Server {
   }
 }
 
-// Create and run server instance
-const server = new AbapAdtServer();
-server.run().catch((error) => {
-  console.error("Failed to start MCP server:", error);
-  process.exit(1);
-});
+if (require.main === module) {
+  new AbapAdtServer().run().catch((error) => {
+    console.error("Failed to start MCP server:", error);
+    process.exit(1);
+  });
+}
