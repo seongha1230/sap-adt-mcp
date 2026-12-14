@@ -10,7 +10,6 @@ enum CustomErrorCode {
 }
 
 export abstract class BaseHandler {
-  protected readonly adtclient: ADTClient;
   protected readonly logger = createLogger(this.constructor.name);
   private readonly rateLimiter = new Map<string, number>();
   private readonly metrics = {
@@ -20,8 +19,11 @@ export abstract class BaseHandler {
     totalTime: 0
   };
 
-  constructor(adtclient: ADTClient) {
-    this.adtclient = adtclient;
+  constructor(private readonly client?: ADTClient) {}
+
+  protected get adtclient(): ADTClient {
+    if (!this.client) throw new Error("SAP client required at tool execution.");
+    return this.client;
   }
 
   protected trackRequest(startTime: number, success: boolean): void {

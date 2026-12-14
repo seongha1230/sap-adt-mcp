@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<Landscape>
+  <Service type='SAPGUI' name='Development &#38; QA' server='sap.invalid' sysnr='02' client='100' systemid='TST'/>
+</Landscape>
