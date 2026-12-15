@@ -17,5 +17,5 @@ const discover = () => discoverSapDestinations(directory, {
   SAPLOGON_LANDSCAPE_FILE: process.env.SAPLOGON_LANDSCAPE_FILE, WINDIR: directory,
 }, "");
 const connection = new LazyConnection(() => undefined, () => store,
-  (present, save) => runConnectWizard(present, save, discover));
+  (present, save, saved) => runConnectWizard(present, save, discover, undefined, saved));
 await new AbapAdtServer(connection, url => fs.writeFile(path.join(directory, "opened-url"), url)).run();

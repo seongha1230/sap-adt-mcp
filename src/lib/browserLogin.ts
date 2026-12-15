@@ -172,48 +172,53 @@ export async function automateLogin(
     "input[type='submit']",
     "#logOnFormSubmit",
   ].filter(Boolean) as string[];
-  let lastAction = 0;
+  const rejection = /invalid (?:credentials|(?:user ?name|email|user id|password))|(?:incorrect|wrong) (?:user ?name|email|user id|password)|(?:user ?name|email|user id) (?:or password is incorrect|not (?:found|recognized))|could not authenticate you|이메일 또는 비밀번호가 올바르지 않|비밀번호가 (?:잘못|일치하지 않)|사용자를 찾을 수 없/i;
+  const rejected = () => new SapLoginStopped("rejected", "SAP에서 로그인 정보를 거부했습니다. 이메일 또는 ID와 비밀번호를 확인해 주세요.");
+  let userSentAt = 0;
   let passwordSentAt = 0;
-  let userSends = 0;
   let finished = false;
-  void done.then(() => { finished = true; }, () => undefined);
+  const finish = () => { finished = true; };
+  void done.then(finish, finish);
   while (true) {
     await new Promise((resolve) => setTimeout(resolve, 400));
     if (finished) return;
-    if (now() - lastAction < 1_000) continue;
+    if ((passwordSentAt || userSentAt) &&
+        await page.getByText(rejection).first().isVisible().catch(() => false)) {
+      throw rejected();
+    }
     const passwordInput = await visible(page, passwordSelectors);
     const userInput = await visible(page, userSelectors);
     if (passwordInput) {
       if (passwordSentAt) {
         // Still (or again) asking for the password a while after it was sent: SAP turned it down.
         if (now() - passwordSentAt < waitAfterPasswordMs) continue;
-        throw new SapLoginStopped("rejected", "SAP login rejected the e-mail or password (sent once, not retried)");
+        throw rejected();
       }
       if (userInput) await userInput.fill(username);
       await passwordInput.fill(password);
       const submit = await visible(page, submitSelectors);
-      if (submit) await submit.click().catch(() => undefined);
-      else await passwordInput.press("Enter").catch(() => undefined);
-      passwordSentAt = lastAction = now();
+      passwordSentAt = now();
+      if (submit) await submit.click({ timeout: 5_000 }).catch(() => undefined);
+      else await passwordInput.press("Enter", { timeout: 5_000 }).catch(() => undefined);
       continue;
     }
     if (userInput) {
-      // The e-mail page (two-step sign-in). Sent twice at most: a page that never moves on is not one this fills.
-      if (userSends >= 2) {
-        if (now() - lastAction < waitAfterPasswordMs) continue;
-        throw new SapLoginStopped("unsupported", "SAP login page did not move on after the e-mail");
+      // On a two-step sign-in, submit the identity once and wait for the password field.
+      if (userSentAt || passwordSentAt) {
+        if (now() - (passwordSentAt || userSentAt) < waitAfterPasswordMs) continue;
+        if (passwordSentAt) throw rejected();
+        throw new SapLoginStopped("unsupported", "SAP 로그인 화면이 다음 단계로 넘어가지 않았습니다. 이메일 또는 ID를 확인해 주세요.");
       }
       await userInput.fill(username);
       const submit = await visible(page, submitSelectors);
-      if (submit) await submit.click().catch(() => undefined);
-      else await userInput.press("Enter").catch(() => undefined);
-      userSends += 1;
-      lastAction = now();
+      userSentAt = now();
+      if (submit) await submit.click({ timeout: 5_000 }).catch(() => undefined);
+      else await userInput.press("Enter", { timeout: 5_000 }).catch(() => undefined);
       continue;
     }
-    // Neither field after the password: a step this cannot do (extra verification, a question to confirm).
-    if (passwordSentAt && now() - passwordSentAt > stuckAfterPasswordMs)
-      throw new SapLoginStopped("unsupported", "SAP login needs a step after the password (e.g. extra verification)");
+    const sentAt = passwordSentAt || userSentAt;
+    if (sentAt && now() - sentAt > stuckAfterPasswordMs)
+      throw new SapLoginStopped("unsupported", "SAP 로그인을 마치려면 추가 인증 또는 확인이 필요합니다.");
   }
 }
 
@@ -233,8 +238,8 @@ async function issueTicket(
 ): Promise<string> {
   if (!config.loginUrl)
     throw new Error("SAP_LOGIN_URL is required for browser_sso");
-  const username = config.interactiveBrowserLogin ? "" : process.env.SAP_LOGIN_USER?.trim() || config.user;
-  const password = config.interactiveBrowserLogin ? undefined : process.env.SAP_LOGIN_PASSWORD;
+  const username = config.interactiveBrowserLogin ? "" : config.user;
+  const password = config.interactiveBrowserLogin ? undefined : config.password;
   if (!interactive && (!username || !password)) {
     throw new Error(
       "Headless SAP login needs SAP_LOGIN_USER and SAP_LOGIN_PASSWORD",

@@ -9,6 +9,9 @@ export interface SapDestination {
   client: string;
   systemId: string;
   cloud: boolean;
+  user?: string;
+  language?: string;
+  sources?: ("eclipse" | "vscode")[];
 }
 
 export function sapUrl(value: string): URL {
@@ -38,7 +41,7 @@ function xmlRows(xml: string, tag: string): Record<string, string>[] {
 function destination(label: string, address: string, client = "", systemId = ""): SapDestination | undefined {
   try {
     const url = sapUrl(address);
-    return { label, url: url.origin, client, systemId, cloud: /\.(?:cloud\.sap|hana\.ondemand\.com)$/i.test(url.hostname) };
+    return { label: label || url.hostname, url: url.origin, client, systemId, cloud: /\.(?:cloud\.sap|(?:s4)?hana\.ondemand\.com)$/i.test(url.hostname) };
   } catch {
     return undefined;
   }
@@ -56,7 +59,7 @@ export function parseLandscape(xml: string) {
     const httpsPort = /^\d{2}$/.test(instance ?? "") ? `:443${instance}` : "";
     const entry = destination(row.name || row.systemid || server?.[1] || row.url,
       row.url || `https://${server![1]}${httpsPort}`, row.client, row.systemid);
-    if (entry) systems.push(entry);
+    if (entry) systems.push({ ...entry, cloud: false });
   }
   return { systems, includes: xmlRows(xml, "Include").map(row => row.url).filter(Boolean) };
 }
@@ -82,20 +85,83 @@ export function parseSaplogonIni(input: string): SapDestination[] {
     const instance = sections.get("database")?.get(id) ?? "";
     const port = !message && /^\d{2}$/.test(instance) ? `:443${instance}` : "";
     const entry = destination(label || host, `https://${host}${port}`, "", sections.get("mssysname")?.get(id));
-    if (entry) entries.push(entry);
+    if (entry) entries.push({ ...entry, cloud: false });
   }
   return entries;
 }
 
 function javaProperties(input: string): Record<string, string> {
-  return Object.fromEntries(Array.from(input.replace(/\\\r?\n[ \t]*/g, "").matchAll(/^\s*([^#!\s:=]+)\s*[:=]\s*([^\r\n]*)/gm),
-    ([, key, value]) => [key, value.replace(/\\(?:u([\da-f]{4})|(.))/gi, (_, hex, char) =>
-      hex ? String.fromCharCode(parseInt(hex, 16)) : ({ n: "\n", r: "\r", t: "\t" }[char as string] ?? char))]));
+  const decode = (value: string) => value.replace(/\\(?:u([\da-f]{4})|(.))/gi, (_, hex, char) =>
+    hex ? String.fromCharCode(parseInt(hex, 16)) : ({ n: "\n", r: "\r", t: "\t" }[char as string] ?? char));
+  const values: Record<string, string> = Object.create(null);
+  for (const line of input.replace(/\\\r?\n[ \t]*/g, "").split(/\r?\n/)) {
+    if (/^\s*[#!]/.test(line)) continue;
+    const match = /^\s*((?:\\.|[^=:\s\\])+)[ \t]*[=:]?[ \t]*(.*)$/.exec(line);
+    if (match) values[decode(match[1])] = decode(match[2]);
+  }
+  return values;
+}
+
+function adtDestination(fields: Record<string, unknown>, id: unknown, source: "eclipse" | "vscode"): SapDestination | undefined {
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const client = text(fields.client);
+  const systemId = (text(fields.systemId) || (source === "vscode" ? text(id) : "")).toUpperCase();
+  const url = text(fields.systemUrl);
+  const entry = destination(text(id) || systemId, url, /^\d{3}$/.test(client) ? client : "", systemId);
+  if (!entry) return undefined;
+  const user = text(fields.user);
+  const language = text(fields.language);
+  if (user && !/pass|secret|token|ticket|cookie|key/i.test(user)) entry.user = user;
+  if (/^[a-z]{2}$/i.test(language)) entry.language = language.toUpperCase();
+  entry.sources = [source];
+  return entry;
 }
 
 export function parseAdtDestination(input: string, project: string): SapDestination | undefined {
   const row = javaProperties(input);
-  return destination(row.id || project, row.systemUrl, row.client, row.systemId);
+  return adtDestination(row, row.id || project, "eclipse");
+}
+
+function parseVsCodeDestinations(input: string): SapDestination[] {
+  try {
+    const data = JSON.parse(input);
+    if (!Array.isArray(data?.destinations)) return [];
+    return data.destinations.slice(0, 200).flatMap((row: { id?: unknown; properties?: Record<string, unknown> } | null) => {
+      if (!row?.properties || typeof row.properties !== "object") return [];
+      const entry = adtDestination(row.properties, row.id, "vscode");
+      return entry ? [entry] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function mergeAdtDestinations(rows: SapDestination[]): SapDestination[] {
+  const unique = new Map<string, SapDestination>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.url.toLowerCase(), row.client, row.user?.toUpperCase() ?? "", row.language ?? ""]);
+    const known = unique.get(key);
+    if (!known) {
+      unique.set(key, row);
+      continue;
+    }
+    known.sources = [...new Set([...known.sources ?? [], ...row.sources ?? []])];
+    if (row.sources?.includes("eclipse") && !known.label.split(", ").includes(row.label)) known.label += `, ${row.label}`;
+  }
+  const list = [...unique.values()];
+  const fullerByUrl = new Map<string, SapDestination[]>();
+  for (const row of list) {
+    if (!row.client && !row.user) continue;
+    const matching = fullerByUrl.get(row.url) ?? [];
+    matching.push(row);
+    fullerByUrl.set(row.url, matching);
+  }
+  return list.filter(row => {
+    const fuller = fullerByUrl.get(row.url);
+    if (row.client || row.user || !fuller) return true;
+    for (const other of fuller) other.sources = [...new Set([...other.sources ?? [], ...row.sources ?? []])];
+    return false;
+  }).sort((a, b) => Number(b.cloud) - Number(a.cloud) || a.label.localeCompare(b.label));
 }
 
 export function landscapeFiles(platform: NodeJS.Platform, home: string, env: NodeJS.ProcessEnv): string[] {
@@ -122,7 +188,7 @@ async function readSmall(file: string): Promise<string> {
 
 async function directories(dir: string): Promise<string[]> {
   return (await fs.readdir(dir, { withFileTypes: true }).catch(() => []))
-    .filter(entry => entry.isDirectory()).slice(0, 100).map(entry => path.join(dir, entry.name));
+    .filter(entry => entry.isDirectory()).slice(0, 200).map(entry => path.join(dir, entry.name));
 }
 
 export async function discoverSapDestinations(
@@ -161,7 +227,7 @@ export async function discoverSapDestinations(
   const configs = (await directories(path.join(home, ".eclipse"))).map(dir => path.join(dir, "configuration"));
   if (process.platform === "darwin" && applications) {
     for (const app of await directories(applications)) {
-      if (/eclipse|sap/i.test(path.basename(app))) configs.push(path.join(app, "Contents", "Eclipse", "configuration"));
+      if (/eclipse|sap/i.test(path.basename(app)) && app.endsWith(".app")) configs.push(path.join(app, "Contents", "Eclipse", "configuration"));
     }
   }
   if (env.ECLIPSE_HOME) configs.push(path.join(env.ECLIPSE_HOME, "configuration"));
@@ -169,15 +235,20 @@ export async function discoverSapDestinations(
   for (const config of configs) {
     const prefs = javaProperties(await readSmall(path.join(config, ".settings", "org.eclipse.ui.ide.prefs")));
     for (const workspace of (prefs.RECENT_WORKSPACES ?? "").split("\n")) {
-      if (path.isAbsolute(workspace)) workspaces.add(workspace);
+      const directory = workspace.trim();
+      if (path.isAbsolute(directory)) workspaces.add(directory);
     }
   }
+  const adt = [];
   for (const workspace of [...workspaces].slice(0, 100)) {
     const cache = path.join(workspace, ".metadata", ".plugins", "org.eclipse.core.resources.semantic", ".cache");
     for (const project of await directories(cache)) {
       const entry = parseAdtDestination(await readSmall(path.join(project, ".destination.http.properties")), path.basename(project));
-      if (entry) systems.push(entry);
+      if (entry) adt.push(entry);
     }
   }
-  return [...new Map(systems.map(entry => [`${entry.url}|${entry.client}|${entry.systemId}`, entry])).values()];
+  adt.push(...parseVsCodeDestinations(await readSmall(path.join(home, ".adtls", "destinations.json"))));
+  return [...mergeAdtDestinations(adt), ...new Map(systems.map(entry => [
+    JSON.stringify([entry.url, entry.client, entry.systemId]), entry,
+  ])).values()];
 }

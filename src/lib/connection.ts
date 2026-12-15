@@ -156,13 +156,16 @@ export function loadConnectionConfig(
     authMode,
     url: env.SAP_URL ?? serviceKey.url ?? "",
     user:
+      (authMode === "browser_sso" ? env.SAP_LOGIN_USER?.trim() : undefined) ??
       env.SAP_USER ??
       env.SAP_LOGIN_USER ??
       serviceKey.user ??
       env.SAP_OAUTH_CLIENT_ID ??
       serviceKey.clientId ??
       "oauth",
-    password: env.SAP_PASSWORD ?? env.SAP_LOGIN_PASSWORD,
+    password: authMode === "browser_sso"
+      ? env.SAP_LOGIN_PASSWORD ?? env.SAP_PASSWORD
+      : env.SAP_PASSWORD ?? env.SAP_LOGIN_PASSWORD,
     client: env.SAP_CLIENT ?? "",
     language: env.SAP_LANGUAGE ?? "EN",
     tokenUrl: env.SAP_OAUTH_TOKEN_URL ?? serviceKey.tokenUrl,
@@ -305,14 +308,14 @@ export function createAdtClient(config: SapConnectionConfig): ADTClient {
         // endpoint. It is single-use and must never accompany normal ADT calls.
         const isTicketBootstrap =
           !ticketConsumed && options.url === "/sap/bc/adt/core/http/sessions";
+        let cachedTicket = false;
         if (isTicketBootstrap) {
           // Always reload instead of retaining a single-use ticket in memory.
           // When no ticket exists, obtain one from the per-system browser
           // profile and environment credentials without opening a window.
-          const stored =
-            (await loadSapSession(config.url, config.sessionNamespace)) ??
-            (await refreshSapSession(config, config.interactiveBrowserLogin));
-          headers.MYSAPSSO2 = reentranceTicket(stored);
+          const stored = await loadSapSession(config.url, config.sessionNamespace);
+          cachedTicket = Boolean(stored);
+          headers.MYSAPSSO2 = reentranceTicket(stored ?? await refreshSapSession(config, config.interactiveBrowserLogin));
         } else if (ticketConsumed) {
           headers["x-sap-security-session"] = "use";
         }
@@ -339,9 +342,10 @@ export function createAdtClient(config: SapConnectionConfig): ADTClient {
           response = await delegate.request({ ...options, headers });
         } catch (error) {
           if (!isTicketBootstrap) throw error;
-          // The cached ticket may have been consumed by a test or another
-          // process. Delete it, mint a fresh one, and retry exactly once.
           await clearSapSession(config.url, config.sessionNamespace);
+          // A previously cached ticket may already have been consumed by another process.
+          // A ticket from this attempt never triggers a second sign-in.
+          if (!cachedTicket) throw error;
           const refreshed = await refreshSapSession(config, config.interactiveBrowserLogin);
           headers.MYSAPSSO2 = reentranceTicket(refreshed);
           response = await delegate.request({ ...options, headers });

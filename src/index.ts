@@ -44,7 +44,7 @@ import {
 } from "./lib/connection.js";
 
 import { ConnectionSetupError, openDefaultBrowser, setupTimeout } from "./lib/connectWizard.js";
-import { LazyConnection } from "./lib/lazyConnection.js";
+import { browserSetupPending, LazyConnection } from "./lib/lazyConnection.js";
 
 function getEnvironmentConnection(): SapConnectionConfig | undefined {
   config({ path: path.resolve(__dirname, "../.env") });
@@ -139,6 +139,17 @@ export class AbapAdtServer extends Server {
     }
   }
 
+  private browserSetupNotice(retryTool: boolean) {
+    const message = "기본 브라우저에서 SAP ADT MCP 연결 설정을 완료해 주세요.";
+    const nextStep = retryTool
+      ? "연결을 저장한 뒤 이 채팅에 알려 주세요. 그때 SAP 작업을 다시 진행할 수 있습니다."
+      : "연결을 저장하거나 사용할 서버를 선택한 뒤 이 채팅에 알려 주세요.";
+    return {
+      content: [{ type: "text" as const, text: `${message} ${nextStep}` }],
+      structuredContent: { status: "browser_setup_required", requiresUserAction: true, message },
+    };
+  }
+
   private handleError(error: unknown) {
     if (!(error instanceof Error)) {
       error = new Error(String(error));
@@ -173,20 +184,36 @@ export class AbapAdtServer extends Server {
 
   private setupToolHandlers() {
     const tools = [
-      ...Object.values(makeHandlers()).flatMap(handler => handler.getTools()),
+      ...Object.values(makeHandlers()).flatMap(handler => handler.getTools()).map(tool => ({
+        ...tool,
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: {
+            ...tool.inputSchema.properties,
+            sapConnectionId: { type: "string", description: "Optional connection ID from sap_connection_list. Defaults to the active SAP connection." },
+          },
+        },
+      })),
       {
-        name: "healthcheck",
-        description: "Check server health and show the active SAP connection",
+        name: "sap_connection_list",
+        description: "List saved SAP connections with their IDs, without credentials",
         inputSchema: { type: "object" as const, properties: {} },
       },
       {
+        name: "healthcheck",
+        description: "Check server health and show the selected SAP connection",
+        inputSchema: { type: "object" as const, properties: {
+          sapConnectionId: { type: "string", description: "Optional connection ID from sap_connection_list." },
+        } },
+      },
+      {
         name: "sap_connection_change",
-        description: "Open browser setup to verify and save a different SAP connection",
+        description: "Open the browser to list, add, edit, or select SAP connections",
         inputSchema: { type: "object" as const, properties: {} },
       },
       {
         name: "sap_connection_clear",
-        description: "Remove the saved SAP connection and its OS credential",
+        description: "Remove the active saved SAP connection and its OS credential",
         inputSchema: { type: "object" as const, properties: {} },
       },
     ];
@@ -197,28 +224,40 @@ export class AbapAdtServer extends Server {
       try {
         const { name } = request.params;
         if (!names.has(name)) throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+        const reportBrowser = process.env.SAP_SETUP_BROWSER === "local" || /codex/i.test(this.getClientVersion()?.name ?? "");
         const present = async (url: string, elicitationId: string, signal: AbortSignal) => {
-          if (!this.getClientCapabilities()?.elicitation?.url) {
+          if (reportBrowser || !this.getClientCapabilities()?.elicitation?.url) {
             await this.openBrowser(url);
             return;
           }
           const relatedRequestId = extra.requestId;
           const result = await this.elicitInput({
             mode: "url", elicitationId, url,
-            message: "Open the local SAP connection page to set up your SAP ADT connection.",
+            message: "SAP ADT 연결을 설정하려면 브라우저에서 연결 페이지를 열어 주세요.",
           }, { relatedRequestId, signal, timeout: setupTimeout });
           if (result.action !== "accept") throw new ConnectionSetupError("SAP connection setup was declined or cancelled.");
           return this.createElicitationCompletionNotifier(elicitationId, { relatedRequestId });
         };
+        if (name === "sap_connection_list") return this.serializeResult(await this.connection.list());
         if (name === "sap_connection_clear") {
           const environmentActive = await this.connection.clear();
           return this.serializeResult({ status: "cleared", environmentActive });
         }
         if (name === "sap_connection_change") {
-          await this.connection.replace(present);
+          const connection = await this.connection.replace(present, reportBrowser);
+          if (connection === browserSetupPending) return this.browserSetupNotice(false);
           return this.serializeResult({ status: "saved" });
         }
-        const { client, config: connectionConfig } = await this.connection.get(present);
+        const args = request.params.arguments;
+        const { sapConnectionId, ...handlerArgs } = args ?? {};
+        request.params.arguments = args && handlerArgs;
+        if (sapConnectionId !== undefined && (typeof sapConnectionId !== "string" || !sapConnectionId)) {
+          throw new McpError(ErrorCode.InvalidParams, "sapConnectionId must be a non-empty string.");
+        }
+        const connection = await (sapConnectionId
+          ? this.connection.forProfile(sapConnectionId) : this.connection.get(present, reportBrowser));
+        if (connection === browserSetupPending) return this.browserSetupNotice(true);
+        const { client, config: connectionConfig } = connection;
         let handlers = this.handlers.get(client);
         if (!handlers) {
           handlers = makeHandlers(client);

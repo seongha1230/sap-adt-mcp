@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import type { ADTClient } from "abap-adt-api";
+import { SapLoginStopped } from "./browserLogin";
 import { connectHtml, connectScript, connectStyle } from "./connectPage";
 import { createAdtClient, type SapConnectionConfig } from "./connection";
 import { discoverSapDestinations, sapUrl } from "./sapDestinations";
@@ -30,36 +31,61 @@ function connectionFromForm(data: Record<string, unknown>): SapConnectionConfig 
   const kind = field("kind");
   const client = field("client").trim();
   const user = field("user").trim();
+  const language = field("language").trim();
   const password = field("password");
-  const sessionNamespace = field("systemId").trim() || client || "default";
+  const sessionNamespace = kind === "cloud" ? randomUUID() : field("systemId").trim() || client || "default";
   if (!["on-premise", "cloud"].includes(kind) || (client && !/^\d{3}$/.test(client)) ||
-      (kind === "on-premise" && (!user || !password))) {
-    throw new ConnectionSetupError("Select an SAP environment and enter valid connection details.");
+      (!user || !password)) {
+    throw new ConnectionSetupError("SAP 연결 유형을 선택하고 연결 정보를 확인해 주세요.");
   }
   let target: URL;
   let loginUrl: string | undefined;
   try {
-    target = sapUrl(field("url").trim());
+    let address = field("url").trim();
     if (kind === "cloud") {
-      const defaultLogin = new URL(target.origin);
-      defaultLogin.hostname = defaultLogin.hostname.replace(/-api(?=\.s4hana\.cloud\.sap$)/i, "");
-      const login = sapUrl(field("loginUrl").trim() || defaultLogin.origin);
+      if (/^my\d+$/i.test(address)) address += ".s4hana.cloud.sap";
+      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(address)) address = `https://${address}`;
+    }
+    // ADT uses the tenant origin, including when a Fiori URL is pasted.
+    const parsed = new URL(address);
+    target = kind === "cloud" && !parsed.username && !parsed.password ? sapUrl(parsed.origin) : sapUrl(address);
+    if (kind === "cloud") {
+      const defaultLogin = new URL("/ui", target.origin);
+      const tenant = target.hostname.match(/^([a-z0-9-]+?)(?:-api)?\.(s4hana\.cloud\.sap|s4hana\.ondemand\.com)$/i);
+      if (tenant) {
+        defaultLogin.hostname = `${tenant[1]}.${tenant[2]}`;
+        target.hostname = `${tenant[1]}-api.${tenant[2]}`;
+      }
+      if (!target.hostname.includes(".")) throw new Error();
+      const login = sapUrl(field("loginUrl").trim() || defaultLogin.href);
       if (target.protocol !== "https:" || login.protocol !== "https:") throw new Error();
       loginUrl = login.href;
     }
   } catch {
-    throw new ConnectionSetupError("Enter a valid SAP URL. Public Cloud requires HTTPS.");
+    throw new ConnectionSetupError("올바른 SAP URL을 입력해 주세요. Public Cloud에는 HTTPS가 필요합니다.");
   }
   return {
-    url: target.origin, client, language: "EN", sessionNamespace,
-    ...(kind === "cloud" ? { authMode: "browser_sso", user: "oauth", loginUrl, interactiveBrowserLogin: true }
-      : { authMode: "basic", user, password }),
+    url: target.origin, client, language: /^[a-z]{2}$/i.test(language) ? language.toUpperCase() : "EN",
+    sessionNamespace, user, password,
+    ...(kind === "cloud" ? { authMode: "browser_sso", loginUrl }
+      : { authMode: "basic" }),
   };
 }
 
 export async function checkSapConnection(config: SapConnectionConfig, signal: AbortSignal): Promise<ADTClient | undefined> {
   if (config.authMode === "browser_sso") {
     try {
+      if (!config.client) {
+        try {
+          const url = new URL("/sap/bc/adt/discovery", config.url);
+          const response = await fetch(url, { redirect: "manual", signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]) });
+          config.client = response.headers.get("www-authenticate")?.match(/\[[A-Z0-9]{3}\/(\d{3})\]/i)?.[1] ?? "";
+          await response.body?.cancel();
+        } catch {
+          // Some tenants omit the realm or only return it on their internal network.
+        }
+      }
+      signal.throwIfAborted();
       const client = createAdtClient(config);
       try {
         await client.login();
@@ -68,8 +94,11 @@ export async function checkSapConnection(config: SapConnectionConfig, signal: Ab
         releaseClient(client);
         throw error;
       }
-    } catch {
-      throw new ConnectionSetupError("SAP SSO sign-in failed. Check the SAP and SSO login URLs and try again.");
+    } catch (error) {
+      if (error instanceof SapLoginStopped) {
+        throw new ConnectionSetupError(error.message);
+      }
+      throw new ConnectionSetupError("SAP SSO 로그인에 실패했습니다. SAP 주소와 SSO 로그인 URL을 확인해 주세요.");
     }
     return;
   }
@@ -91,14 +120,15 @@ export async function checkSapConnection(config: SapConnectionConfig, signal: Ab
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new ConnectionSetupError(`SAP ADT discovery returned HTTP ${response.status}.`);
+      if (response.status === 401) throw new ConnectionSetupError("SAP에서 로그인 정보를 거부했습니다. 사용자 ID와 비밀번호를 확인해 주세요. (HTTP 401)");
+      throw new ConnectionSetupError(`SAP ADT 연결 확인에 실패했습니다 (HTTP ${response.status}).`);
     }
     if (!await isDiscovery(response)) {
-      throw new ConnectionSetupError("The SAP address did not return an ADT discovery document.");
+      throw new ConnectionSetupError("이 SAP 주소에서 ADT 서비스 정보를 찾을 수 없습니다.");
     }
   } catch (error) {
     if (error instanceof ConnectionSetupError) throw error;
-    throw new ConnectionSetupError("Could not reach SAP ADT. Check the URL, network and TLS certificate.");
+    throw new ConnectionSetupError("SAP ADT에 접속할 수 없습니다. URL과 네트워크, TLS 인증서를 확인해 주세요.");
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", cancel);
@@ -130,11 +160,21 @@ export function releaseClient(client?: ADTClient): void {
 
 type Present = (url: string, id: string, signal: AbortSignal) => Promise<(() => Promise<void>) | void>;
 
+export type SavedConnections<T> = {
+  list: () => Promise<{ id: string; label: string; url: string; client: string; cloud: boolean; active: boolean }[]>;
+  details: (id: string) => Promise<{
+    label: string; cloud: boolean; url: string; loginUrl?: string;
+    client: string; user: string; language: string; systemId: string;
+  } | undefined>;
+  activate: (id: string) => Promise<T>;
+};
+
 export async function runConnectWizard<T>(
   present: Present,
-  save: (config: SapConnectionConfig, client?: ADTClient) => Promise<T>,
+  save: (config: SapConnectionConfig, client?: ADTClient, label?: string, editId?: string) => Promise<T>,
   discover = discoverSapDestinations,
   check = checkSapConnection,
+  saved?: SavedConnections<T>,
 ): Promise<T> {
   const token = randomBytes(32).toString("hex");
   const session = randomBytes(32).toString("hex");
@@ -143,7 +183,7 @@ export async function runConnectWizard<T>(
   let host: string;
   let usedToken = false;
   let busy = false;
-  let verified: { config: SapConnectionConfig; client?: ADTClient } | undefined;
+  let verified: { config: SapConnectionConfig; client?: ADTClient; label?: string; editId?: string } | undefined;
   let saving = false;
   let finish!: (connection: T) => void;
   let stop!: (error: unknown) => void;
@@ -151,7 +191,7 @@ export async function runConnectWizard<T>(
   const server = http.createServer((req, res) => {
     void handle(req, res).catch(() => {
       if (!res.headersSent) res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ message: "Invalid connection setup request." }));
+      res.end(JSON.stringify({ message: "연결 설정 요청이 올바르지 않습니다." }));
     });
   });
 
@@ -166,7 +206,7 @@ export async function runConnectWizard<T>(
     function json(status: number, body: object) {
       send(status, JSON.stringify(body), "application/json");
     }
-    if (req.headers.host !== host || controller.signal.aborted) return json(404, { message: "Setup expired." });
+    if (req.headers.host !== host || controller.signal.aborted) return json(404, { message: "연결 설정 시간이 만료됐습니다." });
     if (req.method === "GET" && req.url === `/start/${token}` && !usedToken) {
       usedToken = true;
       res.writeHead(303, {
@@ -176,55 +216,74 @@ export async function runConnectWizard<T>(
       return;
     }
     if (!req.headers.cookie?.split(/;\s*/).includes(cookie)) {
-      return json(404, { message: "Setup link is invalid or was already used." });
+      return json(404, { message: "설정 링크가 잘못됐거나 이미 사용됐습니다." });
     }
     if (req.method === "GET") {
       if (req.url === "/") return send(200, connectHtml, "text/html");
       if (req.url === "/setup.js") return send(200, connectScript, "text/javascript");
       if (req.url === "/style.css") return send(200, connectStyle, "text/css");
+      if (req.url === "/connections") return json(200, { connections: await saved?.list() ?? [] });
       if (req.url === "/systems") return json(200, { systems: await discover() });
-      return json(404, { message: "Page not found." });
+      return json(404, { message: "페이지를 찾을 수 없습니다." });
     }
     if (req.method !== "POST" || req.headers.origin !== `http://${host}` ||
         req.headers["content-type"] !== "application/json") {
-      return json(403, { message: "Invalid setup request origin." });
+      return json(403, { message: "설정 페이지에서 요청을 다시 보내 주세요." });
     }
     if (req.url === "/cancel" && !saving) {
       json(200, {});
       stop(new ConnectionSetupError("SAP connection setup was cancelled."));
       return;
     }
-    if (busy) return json(409, { message: "Another setup operation is in progress." });
+    if (busy) return json(409, { message: "다른 연결 작업을 진행 중입니다." });
     busy = true;
     try {
-      if (req.url === "/check") {
-        releaseClient(verified?.client);
-        verified = undefined;
+      if (req.url === "/check" || req.url === "/activate" || req.url === "/connection-details") {
         let body = "";
         for await (const chunk of req) {
           body += chunk;
-          if (body.length > 16_384) throw new ConnectionSetupError("Connection details are too long.");
+          if (body.length > 16_384) throw new ConnectionSetupError("연결 정보가 너무 깁니다.");
         }
-        const config = connectionFromForm(JSON.parse(body));
+        const data = JSON.parse(body);
+        if (req.url !== "/check") {
+          if (!saved || typeof data.id !== "string") return json(400, { message: "저장된 연결을 선택해 주세요." });
+          if (req.url === "/connection-details") {
+            const details = await saved.details(data.id);
+            return details ? json(200, details) : json(404, { message: "저장된 연결을 찾을 수 없습니다." });
+          }
+          saving = true;
+          const connection = await saved.activate(data.id);
+          json(200, {});
+          finish(connection);
+          return;
+        }
+        releaseClient(verified?.client);
+        verified = undefined;
+        const editId = typeof data.editId === "string" && data.editId ? data.editId : undefined;
+        if (editId && !await saved?.details(editId)) {
+          return json(404, { message: "수정할 연결을 찾을 수 없습니다." });
+        }
+        const config = connectionFromForm(data);
         const client = await check(config, controller.signal);
         if (controller.signal.aborted) {
           releaseClient(client);
           return;
         }
-        verified = { config, client };
+        const label = typeof data.label === "string" ? data.label.trim().slice(0, 80) || undefined : undefined;
+        verified = { config, client, label, editId };
         return json(200, {});
       }
       if (req.url === "/save" && verified) {
         saving = true;
-        const connection = await save(verified.config, verified.client);
+        const connection = await save(verified.config, verified.client, verified.label, verified.editId);
         verified = undefined;
         json(200, {});
         finish(connection);
         return;
       }
-      return json(400, { message: "Check the connection before saving." });
+      return json(400, { message: "저장하기 전에 연결을 확인해 주세요." });
     } catch (error) {
-      return json(400, { message: error instanceof ConnectionSetupError ? error.message : "Could not complete setup. Check the connection details and credential store." });
+      return json(400, { message: error instanceof ConnectionSetupError ? error.message : "설정을 완료하지 못했습니다. 연결 정보와 자격 증명 저장소를 확인해 주세요." });
     } finally {
       saving = busy = false;
     }

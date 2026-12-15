@@ -116,7 +116,11 @@ function configDirectory(): string {
 type StoredConnection = Pick<SapConnectionConfig, "url" | "client" | "user" | "language" | "loginUrl" | "sessionNamespace"> & {
   authMode: "basic" | "browser_sso";
   secretId?: string;
+  label?: string;
 };
+
+type Profile = { id: string; connection: StoredConnection };
+type StoredProfiles = { activeId: string; profiles: Profile[] };
 
 export class ConnectionStore {
   private readonly file: string;
@@ -125,70 +129,134 @@ export class ConnectionStore {
     this.file = path.join(directory, "connection.json");
   }
 
-  private async read(): Promise<StoredConnection | undefined> {
+  private async read(): Promise<StoredProfiles | undefined> {
     try {
-      const row = JSON.parse(await fs.readFile(this.file, "utf8")) as StoredConnection;
-      if ((row.authMode !== "basic" && row.authMode !== "browser_sso") ||
-          typeof row.url !== "string" || typeof row.user !== "string" ||
-          typeof row.client !== "string" || typeof row.language !== "string" ||
-          typeof row.sessionNamespace !== "string" ||
-          (row.authMode === "basic" && !/^[a-f\d-]{36}$/.test(row.secretId ?? "")) ||
-          (row.authMode === "browser_sso" && !row.loginUrl)) {
-        throw new Error("Invalid saved SAP connection.");
+      const value = JSON.parse(await fs.readFile(this.file, "utf8"));
+      const data: StoredProfiles = Array.isArray(value.profiles) ? value
+        : { activeId: "legacy", profiles: [{ id: "legacy", connection: value }] };
+      const ids = new Set(data.profiles.map(profile => profile.id));
+      if (!ids.has(data.activeId) || ids.size !== data.profiles.length) throw new Error();
+      for (const { id, connection: row } of data.profiles) {
+        if (typeof id !== "string" ||
+            (row.authMode !== "basic" && row.authMode !== "browser_sso") ||
+            typeof row.url !== "string" || typeof row.user !== "string" ||
+            typeof row.client !== "string" || typeof row.language !== "string" ||
+            typeof row.sessionNamespace !== "string" ||
+            (row.label !== undefined && typeof row.label !== "string") ||
+            ((row.authMode === "basic" || row.secretId !== undefined) && !/^[a-f\d-]{36}$/.test(row.secretId ?? "")) ||
+            (row.authMode === "browser_sso" && !row.loginUrl)) throw new Error();
+        sapUrl(row.url);
+        if (row.loginUrl) sapUrl(row.loginUrl);
       }
-      sapUrl(row.url);
-      if (row.loginUrl) sapUrl(row.loginUrl);
-      return row;
+      return data;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw new Error("Could not read the saved SAP connection.");
     }
   }
 
-  async load(): Promise<SapConnectionConfig | undefined> {
+  async list() {
+    const data = await this.read();
+    return data?.profiles.map(({ id, connection }) => ({
+      id, label: connection.label || new URL(connection.url).host,
+      url: connection.url, client: connection.client,
+      cloud: connection.authMode === "browser_sso", active: id === data.activeId,
+    })) ?? [];
+  }
+
+  async details(id: string) {
+    const data = await this.read();
+    const row = data?.profiles.find(profile => profile.id === id)?.connection;
+    if (!row) return undefined;
+    return {
+      label: row.label ?? "",
+      cloud: row.authMode === "browser_sso",
+      url: row.url,
+      loginUrl: row.loginUrl,
+      client: row.client,
+      user: row.user === "oauth" && row.authMode === "browser_sso" && !row.secretId ? "" : row.user,
+      language: row.language,
+      systemId: row.authMode === "basic" ? row.sessionNamespace : "",
+    };
+  }
+
+  private async credentials(row: StoredConnection): Promise<SapConnectionConfig | undefined> {
+    const { secretId, label: _label, ...connection } = row;
+    const password = secretId ? await this.secrets.get(secretId) : undefined;
+    if (secretId && !password) return undefined;
+    return { ...connection, password, interactiveBrowserLogin: row.authMode === "browser_sso" && !secretId };
+  }
+
+  async load(id?: string): Promise<SapConnectionConfig | undefined> {
     if (!await this.read()) return undefined;
     return withProfileLock(this.file, async () => {
-      const row = await this.read();
-      if (!row) return undefined;
-      const { secretId, ...connection } = row;
-      const password = secretId ? await this.secrets.get(secretId) : undefined;
-      if (row.authMode === "basic" && !password) return undefined;
-      return { ...connection, password, interactiveBrowserLogin: row.authMode === "browser_sso" };
+      const data = await this.read();
+      const row = data?.profiles.find(profile => profile.id === (id ?? data.activeId))?.connection;
+      return row && this.credentials(row);
     });
   }
 
-  async save(config: SapConnectionConfig): Promise<void> {
-    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-    await withProfileLock(this.file, () => this.saveLocked(config));
+  async activate(id: string): Promise<SapConnectionConfig | undefined> {
+    if (!await this.read()) return undefined;
+    return withProfileLock(this.file, async () => {
+      const data = await this.read();
+      const row = data?.profiles.find(profile => profile.id === id)?.connection;
+      if (!data || !row) return undefined;
+      const config = await this.credentials(row);
+      if (config && data.activeId !== id) await this.write({ ...data, activeId: id });
+      return config;
+    });
   }
 
-  private async saveLocked(config: SapConnectionConfig): Promise<void> {
-    const { authMode, url, client, user, language, loginUrl, sessionNamespace, password } = config;
-    if (authMode === "oauth2" || (authMode === "basic" && !password)) throw new Error("Invalid connection to save.");
-    const previous = await this.read();
-    const secretId = authMode === "basic" ? randomUUID() : undefined;
-    const row: StoredConnection = { authMode, url, client, user, language, loginUrl, sessionNamespace, secretId };
+  async save(config: SapConnectionConfig, label?: string, editId?: string): Promise<void> {
+    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    await withProfileLock(this.file, async () => {
+      const { authMode, url, client, user, language, loginUrl, sessionNamespace, password } = config;
+      if (authMode === "oauth2" || (authMode === "basic" && !password)) throw new Error("Invalid connection to save.");
+      const data = await this.read();
+      const previous = editId
+        ? data?.profiles.find(profile => profile.id === editId)
+        : data?.profiles.find(({ connection }) =>
+          connection.url === url && connection.client === client && connection.authMode === authMode &&
+          connection.user === user && connection.sessionNamespace === sessionNamespace);
+      if (editId && !previous) throw new Error("The connection to edit no longer exists.");
+      const id = previous?.id ?? randomUUID();
+      const secretId = password ? randomUUID() : undefined;
+      const row: StoredConnection = { authMode, url, client, user, language, loginUrl, sessionNamespace, secretId, label };
+      try {
+        if (secretId) await this.secrets.set(secretId, password!);
+        const profiles = [...(data?.profiles ?? []).filter(profile => profile.id !== id), { id, connection: row }];
+        await this.write({ activeId: id, profiles });
+      } catch {
+        if (secretId) await this.secrets.delete(secretId).catch(() => undefined);
+        throw new Error("Could not save the SAP connection. Check the OS credential store and settings folder.");
+      }
+      if (previous?.connection.secretId) await this.secrets.delete(previous.connection.secretId);
+    });
+  }
+
+  private async write(data: StoredProfiles): Promise<void> {
     const temporaryFile = path.join(this.directory, `connection-${randomUUID()}.tmp`);
     try {
-      if (secretId) await this.secrets.set(secretId, password!);
-      await fs.writeFile(temporaryFile, JSON.stringify(row, null, 2), { mode: 0o600, flag: "wx" });
+      await fs.writeFile(temporaryFile, JSON.stringify(data, null, 2), { mode: 0o600, flag: "wx" });
       await fs.rename(temporaryFile, this.file);
-    } catch {
-      if (secretId) await this.secrets.delete(secretId).catch(() => undefined);
+    } finally {
       await fs.rm(temporaryFile, { force: true }).catch(() => undefined);
-      throw new Error("Could not save the SAP connection. Check the OS credential store and settings folder.");
     }
-    if (previous?.secretId) await this.secrets.delete(previous.secretId);
   }
 
   async clear(): Promise<void> {
     if (!await this.read()) return;
     await withProfileLock(this.file, async () => {
-      const row = await this.read();
-      if (!row) return;
+      const data = await this.read();
+      const row = data?.profiles.find(profile => profile.id === data.activeId)?.connection;
+      if (!row || !data) return;
       if (row.secretId) await this.secrets.delete(row.secretId);
       if (row.authMode === "browser_sso") await clearSapSession(row.url, row.sessionNamespace);
-      await fs.rm(this.file, { force: true });
+      const profiles = data.profiles.filter(profile => profile.id !== data.activeId);
+      const next = profiles[profiles.length - 1];
+      if (next) await this.write({ activeId: next.id, profiles });
+      else await fs.rm(this.file, { force: true });
     });
   }
 }
